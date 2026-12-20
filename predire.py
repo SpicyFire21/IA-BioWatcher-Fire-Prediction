@@ -65,9 +65,9 @@ def main():
                 "co2": float(derniere["co2"]),
             },
         }
-        print(json.dumps(res, ensure_ascii=False))
+        print(json.dumps(res, ensure_ascii=True))
     except Exception as e:  # l'API Node lit l'erreur sur stdout
-        print(json.dumps({"erreur": str(e)}, ensure_ascii=False))
+        print(json.dumps({"erreur": str(e)}, ensure_ascii=True))
         sys.exit(1)
 
 
