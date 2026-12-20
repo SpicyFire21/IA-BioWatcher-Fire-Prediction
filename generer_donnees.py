@@ -4,6 +4,7 @@ Usage : python generer_donnees.py [nb_jours] [fichier_sortie]
 À remplacer par vos vraies mesures dès que vous en avez (mêmes colonnes + 'timestamp').
 La colonne 'feu' (1 = départ de feu simulé) ne sert qu'à évaluer le détecteur.
 """
+import os
 import sys
 
 import numpy as np
@@ -81,3 +82,22 @@ df = pd.DataFrame({
 df.to_csv(SORTIE, index=False)
 nb_evenements = int(((np.diff(feu, prepend=0)) == 1).sum())
 print(f"{len(df)} lignes, {N_JOURS} jours, {nb_evenements} événements de feu simulés -> {SORTIE}")
+
+# Météo simulée : une observation par jour, même format que le schéma Mongoose "Meteo"
+# (placée à la fin pour ne pas changer les mesures de capteurs ci-dessus)
+quot = pd.DataFrame({"p": pression, "h": humidite}, index=t).resample("1D").mean()
+nb = len(quot)
+score = (1012 - quot["p"]) / 4 + (quot["h"] - 75) / 12 + rng.normal(0, 0.8, nb)
+proba_pluie = 1 / (1 + np.exp(-(score - 1)))
+pluie = np.where(rng.random(nb) < proba_pluie, rng.gamma(1.5, 3.0, nb), 0.0).round(1)
+vent = np.clip(10 + 0.9 * (1015 - quot["p"]) + ar1(nb, 3, 6) + rng.normal(0, 3, nb), 2, 90).round(0)
+meteo = pd.DataFrame({
+    "date": quot.index.strftime("%Y-%m-%d"),
+    "nature": "observation",
+    "pluieMm": pluie,
+    "ventKmh": vent,
+    "directionVent": rng.choice(["N", "NE", "E", "SE", "S", "SO", "O", "NO"], nb),
+})
+fichier_meteo = os.path.join(os.path.dirname(SORTIE), "meteo_simulee.csv")
+meteo.to_csv(fichier_meteo, index=False)
+print(f"{nb} jours de météo simulée -> {fichier_meteo}")

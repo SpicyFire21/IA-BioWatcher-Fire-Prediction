@@ -16,6 +16,9 @@ FEATURES_RISQUE = [
 # Variables du détecteur de départ de feu
 FEATURES_ANOMALIE = ["d_co2", "d_temp", "d_hum", "co2_ecart"]
 
+# Variables météo (observations pluie / vent de la collection Meteo), optionnelles
+FEATURES_METEO = ["pluie_jour", "pluie_3j", "jours_sans_pluie", "vent_max_jour"]
+
 
 # ---------------------------------------------------------------- chargement
 def preparer(df):
@@ -50,6 +53,53 @@ def charger_mongo(uri, base, id_esp, jours=6):
     return preparer(pd.DataFrame(docs))
 
 
+# ---------------------------------------------------------------- météo (collection Meteo)
+def preparer_meteo(df):
+    """Observations Météo-France : colonnes date, pluieMm, ventKmh (+ nature si présente)."""
+    manquantes = [c for c in ["date", "pluieMm", "ventKmh"] if c not in df.columns]
+    if manquantes:
+        raise ValueError(f"Colonnes météo manquantes : {manquantes}")
+    df = df.copy()
+    if "nature" in df.columns:
+        df = df[df["nature"] == "observation"]  # les prévisions ne servent pas à l'entraînement
+    df["date"] = pd.to_datetime(df["date"])
+    if df["date"].dt.tz is not None:
+        df["date"] = df["date"].dt.tz_convert("UTC").dt.tz_localize(None)
+    return df.sort_values("date").drop_duplicates("date").set_index("date")[["pluieMm", "ventKmh"]]
+
+
+def charger_meteo_csv(chemin):
+    return preparer_meteo(pd.read_csv(chemin))
+
+
+def charger_meteo_mongo(uri, base, zone, collection="meteos", jours=40):
+    """Observations de la zone (ObjectId) sur les derniers jours ; None s'il n'y en a pas."""
+    from datetime import datetime, timedelta, timezone
+    from bson import ObjectId
+    from pymongo import MongoClient
+
+    depuis = datetime.now(timezone.utc) - timedelta(days=jours)
+    docs = list(
+        MongoClient(uri)[base][collection].find(
+            {"zone": ObjectId(zone), "nature": "observation", "date": {"$gte": depuis}}, {"_id": 0}
+        )
+    )
+    return preparer_meteo(pd.DataFrame(docs)) if docs else None
+
+
+def meteo_par_jour(meteo):
+    """Résumé quotidien : pluie du jour, pluie sur 3 jours, jours sans pluie, vent max."""
+    q = meteo.resample("1D").agg({"pluieMm": lambda s: s.sum(min_count=1), "ventKmh": "max"})
+    m = pd.DataFrame(index=q.index)
+    m["pluie_jour"] = q["pluieMm"]
+    m["vent_max_jour"] = q["ventKmh"]
+    m["pluie_3j"] = q["pluieMm"].rolling(3).sum()
+    pluvieux = q["pluieMm"] >= 1.0
+    m["jours_sans_pluie"] = (~pluvieux).groupby(pluvieux.cumsum()).cumsum().clip(upper=30)
+    m.loc[q["pluieMm"].isna(), "jours_sans_pluie"] = np.nan
+    return m
+
+
 # ---------------------------------------------------------------- risque
 def indice_angstrom(humidite, temperature):
     """Indice d'Angström : plus il est bas, plus le risque d'incendie est élevé."""
@@ -64,8 +114,8 @@ def niveau_depuis_indice(indice):
     return n
 
 
-def construire_jours(df, avec_cible=True):
-    """Une ligne par jour : résumé des mesures + variables de tendance."""
+def construire_jours(df, avec_cible=True, meteo=None):
+    """Une ligne par jour : résumé des mesures + variables de tendance (+ météo si fournie)."""
     hor = df[COLONNES].resample("1h").mean().interpolate(limit=6)
     quot = hor.resample("1D").agg({
         "temperature": ["max", "min", "mean"],
@@ -89,10 +139,15 @@ def construire_jours(df, avec_cible=True):
     j["jour_sin"] = np.sin(2 * np.pi * j.index.dayofyear / 365.25)
     j["jour_cos"] = np.cos(2 * np.pi * j.index.dayofyear / 365.25)
 
+    cols = list(FEATURES_RISQUE)
+    if meteo is not None:
+        j = j.join(meteo_par_jour(meteo))
+        cols += FEATURES_METEO
+
     if avec_cible:
         j["cible"] = j["niveau"].shift(-1)  # niveau de risque du lendemain
-        return j.dropna(subset=FEATURES_RISQUE + ["cible"])
-    return j.dropna(subset=FEATURES_RISQUE)
+        return j.dropna(subset=cols + ["cible"])
+    return j.dropna(subset=cols)
 
 
 # ---------------------------------------------------------------- départ de feu
