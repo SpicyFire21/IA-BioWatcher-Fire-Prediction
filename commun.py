@@ -1,26 +1,17 @@
-"""Fonctions partagées : chargement des données, indice de risque, variables des modèles."""
+"""Fonctions partagées : chargement des données (capteurs, météo, état IFM), Angström, détecteur de feu."""
 import numpy as np
 import pandas as pd
+
+from ifm import COLONNES_IFM
 
 COLONNES = ["temperature", "pression", "humidite", "co2"]
 NOMS_NIVEAUX = {0: "faible", 1: "modéré", 2: "élevé", 3: "très élevé"}
 
-# Variables du modèle de risque (le CO2 n'y figure pas : il sert à la détection de feu)
-FEATURES_RISQUE = [
-    "temperature_13h", "humidite_13h", "pression_13h",
-    "temperature_max", "humidite_min", "pression_mean",
-    "d_pression_24h", "d_tmax", "tmax_3j", "hmin_3j",
-    "niveau", "niveau_veille", "jour_sin", "jour_cos",
-]
-
 # Variables du détecteur de départ de feu
 FEATURES_ANOMALIE = ["d_co2", "d_temp", "d_hum", "co2_ecart"]
 
-# Variables météo (observations pluie / vent de la collection Meteo), optionnelles
-FEATURES_METEO = ["pluie_jour", "pluie_3j", "jours_sans_pluie", "vent_max_jour"]
 
-
-# ---------------------------------------------------------------- chargement
+# ---------------------------------------------------------------- capteurs (collection mesures)
 def preparer(df):
     manquantes = [c for c in COLONNES + ["timestamp"] if c not in df.columns]
     if manquantes:
@@ -53,19 +44,35 @@ def charger_mongo(uri, base, id_esp, jours=6):
     return preparer(pd.DataFrame(docs))
 
 
+def jours_capteurs(df):
+    """Température et humidité de 13 h UTC pour chaque jour (comme à l'entraînement) + indice d'Angström."""
+    hor = df[["temperature", "humidite"]].resample("1h").mean().interpolate(limit=6)
+    h13 = hor[hor.index.hour == 13].copy()
+    h13.index = h13.index.normalize()
+    j = h13.rename(columns={"temperature": "temperature_13h", "humidite": "humidite_13h"}).dropna()
+    j["indice"] = indice_angstrom(j["humidite_13h"], j["temperature_13h"])
+    j["niveau"] = niveau_depuis_indice(j["indice"].values).astype(int)
+    return j
+
+
 # ---------------------------------------------------------------- météo (collection Meteo)
 def preparer_meteo(df):
-    """Observations Météo-France : colonnes date, pluieMm, ventKmh (+ nature si présente)."""
+    """Documents du schéma Meteo (observations ET prévisions) -> DataFrame indexé par date.
+
+    Colonnes : nature, pluieMm, ventKmh et, si elles existent, temperatureC et humiditePct
+    (nécessaires seulement aux prévisions, pour faire avancer l'IFM sur J+1 à J+3).
+    """
     manquantes = [c for c in ["date", "pluieMm", "ventKmh"] if c not in df.columns]
     if manquantes:
         raise ValueError(f"Colonnes météo manquantes : {manquantes}")
     df = df.copy()
-    if "nature" in df.columns:
-        df = df[df["nature"] == "observation"]  # les prévisions ne servent pas à l'entraînement
+    if "nature" not in df.columns:
+        df["nature"] = "observation"
     df["date"] = pd.to_datetime(df["date"])
     if df["date"].dt.tz is not None:
         df["date"] = df["date"].dt.tz_convert("UTC").dt.tz_localize(None)
-    return df.sort_values("date").drop_duplicates("date").set_index("date")[["pluieMm", "ventKmh"]]
+    cols = ["nature", "pluieMm", "ventKmh"] + [c for c in ("temperatureC", "humiditePct") if c in df.columns]
+    return df.sort_values("date").drop_duplicates(["nature", "date"]).set_index("date")[cols]
 
 
 def charger_meteo_csv(chemin):
@@ -73,54 +80,50 @@ def charger_meteo_csv(chemin):
 
 
 def charger_meteo_mongo(uri, base, zone, collection="meteos", jours=60):
-    """Observations de la zone (ObjectId) sur les derniers jours ; None s'il n'y en a pas."""
+    """Observations des `jours` derniers jours ET prévisions de la zone (ObjectId) ; None s'il n'y en a pas."""
     from datetime import datetime, timedelta, timezone
     from bson import ObjectId
     from pymongo import MongoClient
 
     depuis = datetime.now(timezone.utc) - timedelta(days=jours)
     docs = list(
-        MongoClient(uri)[base][collection].find(
-            {"zone": ObjectId(zone), "nature": "observation", "date": {"$gte": depuis}}, {"_id": 0}
-        )
+        MongoClient(uri)[base][collection].find({"zone": ObjectId(zone), "date": {"$gte": depuis}}, {"_id": 0})
     )
     return preparer_meteo(pd.DataFrame(docs)) if docs else None
 
 
-def meteo_par_jour(meteo):
-    """Résumé quotidien : pluie du jour, pluie sur 3 jours, jours sans pluie, vent max."""
-    q = meteo.resample("1D").agg({"pluieMm": lambda s: s.sum(min_count=1), "ventKmh": "max"})
-    m = pd.DataFrame(index=q.index)
-    m["pluie_jour"] = q["pluieMm"]
-    m["vent_max_jour"] = q["ventKmh"]
-    m["pluie_3j"] = q["pluieMm"].rolling(3).sum()
-    pluvieux = q["pluieMm"] >= 1.0
-    m["jours_sans_pluie"] = (~pluvieux).groupby(pluvieux.cumsum()).cumsum().clip(upper=30)
-    m.loc[q["pluieMm"].isna(), "jours_sans_pluie"] = np.nan
-    return m
+def meteo_quotidienne(m):
+    """Une ligne par jour : pluie (somme, mm), vent (moyenne, km/h) et, si présents dans les documents,
+    température et humidité à 13 h UTC (à défaut, moyenne de la journée)."""
+    g = m.resample("1D")
+    q = pd.DataFrame({"pluie": g["pluieMm"].sum(min_count=1), "vent": g["ventKmh"].mean()})
+    for col, nom in (("temperatureC", "temperature"), ("humiditePct", "humidite")):
+        if col in m.columns:
+            h13 = m[m.index.hour == 13][col].resample("1D").mean()
+            q[nom] = h13.reindex(q.index).fillna(g[col].mean())
+    return q
 
 
-def variables_meteo_reel(meteo, seuil_pluie_mm=1.0):
-    """Variables pluie / vent du modèle entraîné sur données réelles (notebook, section 3).
+# ---------------------------------------------------------------- état de l'IFM (collection Ifm)
+def charger_etat_ifm_mongo(uri, base, zone, collection="ifms"):
+    """Dernier état IFM enregistré pour la zone : {date, ffmc, dmc, dc, isi, bui, fwi} ou None."""
+    from bson import ObjectId
+    from pymongo import MongoClient
 
-    Mêmes définitions que le notebook :
-      pluie_jour, sans_pluie_j (jours depuis la dernière pluie >= 1 mm, plafonné à 60),
-      pluie_7j, pluie_30j, vent_max, vent_moy.
-    Le notebook utilise des m/s (Météo-France) alors que le schéma Meteo est en km/h : conversion ici.
-    Hypothèse : pluieMm est une quantité par enregistrement (elle est sommée par jour).
-    """
-    q = meteo.resample("1D").agg({"pluieMm": lambda s: s.sum(min_count=1), "ventKmh": ["max", "mean"]})
-    q.columns = ["pluie", "vent_max_kmh", "vent_moy_kmh"]
-    pj = q["pluie"]
-    pluvieux = pj.fillna(0) >= seuil_pluie_mm
-    m = pd.DataFrame(index=q.index)
-    m["pluie_jour"] = pj
-    m["sans_pluie_j"] = pluvieux.groupby(pluvieux.cumsum()).cumcount().clip(upper=60)
-    m["pluie_7j"] = pj.rolling(7, min_periods=5).sum()
-    m["pluie_30j"] = pj.rolling(30, min_periods=20).sum()
-    m["vent_max"] = q["vent_max_kmh"] / 3.6
-    m["vent_moy"] = q["vent_moy_kmh"] / 3.6
-    return m
+    doc = MongoClient(uri)[base][collection].find_one({"zone": ObjectId(zone)}, {"_id": 0}, sort=[("date", -1)])
+    if doc is None:
+        return None
+    date = pd.Timestamp(doc["date"])
+    if date.tzinfo is not None:
+        date = date.tz_convert("UTC").tz_localize(None)
+    return {"date": date.normalize(), **{c: doc.get(c) for c in COLONNES_IFM}}
+
+
+def etat_climatologique(jour, paquet):
+    """(FFMC, DMC, DC) typiques d'un jour de l'année, pour démarrer quand aucun état n'est enregistré."""
+    i = min(pd.Timestamp(jour).dayofyear, 365) - 1
+    c = paquet["etat_climatologique"]
+    return c["ffmc"][i], c["dmc"][i], c["dc"][i]
 
 
 # ---------------------------------------------------------------- risque
@@ -135,42 +138,6 @@ def niveau_depuis_indice(indice):
     n = np.select([i <= 1.5, i <= 2.5, i <= 4.0], [3, 2, 1], default=0).astype(float)
     n[np.isnan(i)] = np.nan
     return n
-
-
-def construire_jours(df, avec_cible=True, meteo=None):
-    """Une ligne par jour : résumé des mesures + variables de tendance (+ météo si fournie)."""
-    hor = df[COLONNES].resample("1h").mean().interpolate(limit=6)
-    quot = hor.resample("1D").agg({
-        "temperature": ["max", "min", "mean"],
-        "humidite": ["min", "mean"],
-        "pression": ["mean", "min"],
-        "co2": ["mean", "max"],
-    })
-    quot.columns = ["_".join(c) for c in quot.columns]
-
-    h13 = hor[hor.index.hour == 13][["temperature", "humidite", "pression"]].copy()
-    h13.index = h13.index.normalize()
-    j = quot.join(h13.add_suffix("_13h"))
-
-    j["indice"] = indice_angstrom(j["humidite_13h"], j["temperature_13h"])
-    j["niveau"] = niveau_depuis_indice(j["indice"].values)
-    j["niveau_veille"] = j["niveau"].shift(1)
-    j["d_pression_24h"] = j["pression_mean"].diff()
-    j["d_tmax"] = j["temperature_max"].diff()
-    j["tmax_3j"] = j["temperature_max"].rolling(3).mean()
-    j["hmin_3j"] = j["humidite_min"].rolling(3).min()
-    j["jour_sin"] = np.sin(2 * np.pi * j.index.dayofyear / 365.25)
-    j["jour_cos"] = np.cos(2 * np.pi * j.index.dayofyear / 365.25)
-
-    cols = list(FEATURES_RISQUE)
-    if meteo is not None:
-        j = j.join(meteo_par_jour(meteo))
-        cols += FEATURES_METEO
-
-    if avec_cible:
-        j["cible"] = j["niveau"].shift(-1)  # niveau de risque du lendemain
-        return j.dropna(subset=cols + ["cible"])
-    return j.dropna(subset=cols)
 
 
 # ---------------------------------------------------------------- départ de feu

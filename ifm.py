@@ -79,27 +79,34 @@ def jour_ifm(T, H, W, ro, mois, ffmc0, dmc0, dc0):
     return ffmc, dmc, dc, isi, bui, fwi
 
 
+COLONNES_IFM = ["ffmc", "dmc", "dc", "isi", "bui", "fwi"]
+
+
+def avancer_ifm(etat, index, T, H, W, pluie):
+    """Fait avancer l'IFM jour par jour à partir de l'état de la veille.
+
+    etat : (FFMC, DMC, DC) de la veille ; index : dates (une par jour, consécutives) ;
+    T (°C), H (%), W (vent en km/h), pluie (mm sur la journée) : tableaux de même longueur.
+    """
+    T, H, W, pluie = (np.asarray(x, dtype=float) for x in (T, H, W, pluie))
+    mois = pd.DatetimeIndex(index).month.values
+    sortie = np.empty((len(T), 6))
+    f, p, d = etat
+    for i in range(len(T)):
+        f, p, d, isi, bui, fwi = jour_ifm(T[i], H[i], W[i], pluie[i], mois[i], f, p, d)
+        sortie[i] = (f, p, d, isi, bui, fwi)
+    return pd.DataFrame(sortie, index=index, columns=COLONNES_IFM)
+
+
 def calculer_ifm(index, T, H, W, pluie, depart=(85.0, 6.0, 15.0), echauffement=365):
     """Série quotidienne continue. `index` : dates ; T, H, W, pluie : tableaux de même longueur.
 
     L'IFM a une longue mémoire (surtout le DC) : on calcule d'abord un an pour obtenir l'état d'un
     même jour de l'année suivante, puis on relance depuis le début avec cet état comme départ.
     """
-    T, H, W, pluie = (np.asarray(x, dtype=float) for x in (T, H, W, pluie))
-    mois = pd.DatetimeIndex(index).month.values
-
-    def courir(etat):
-        sortie = np.empty((len(T), 6))
-        f, p, d = etat
-        for i in range(len(T)):
-            f, p, d, isi, bui, fwi = jour_ifm(T[i], H[i], W[i], pluie[i], mois[i], f, p, d)
-            sortie[i] = (f, p, d, isi, bui, fwi)
-        return sortie
-
-    premiere = courir(depart)
-    etat = tuple(premiere[min(echauffement, len(T) - 1), :3])
-    res = courir(etat)
-    return pd.DataFrame(res, index=index, columns=["ffmc", "dmc", "dc", "isi", "bui", "fwi"])
+    premiere = avancer_ifm(depart, index, T, H, W, pluie)
+    etat = tuple(premiere.iloc[min(echauffement, len(premiere) - 1)][["ffmc", "dmc", "dc"]])
+    return avancer_ifm(etat, index, T, H, W, pluie)
 
 
 if __name__ == "__main__":
