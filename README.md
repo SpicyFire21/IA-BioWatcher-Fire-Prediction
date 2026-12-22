@@ -1,70 +1,103 @@
 # BioWatcher : IA de prédiction du risque d'incendie
 
-Données utilisées : température, pression, humidité, CO2 (capteurs), et pluie / vent (collection `Meteo`).
+## Vue d'ensemble
 
-## Contenu
-
-| Fichier | Rôle |
+| Élément | Rôle |
 |---|---|
-| `commun.py` | Chargement (CSV / MongoDB), indice d'Angström, variables des modèles |
-| `generer_donnees.py` | Données **simulées** (3 ans) : capteurs avec feux simulés, + météo simulée |
-| `entrainer.py` | Entraîne et évalue les modèles |
+| `BioWatcher_dataset_risque.ipynb` | Construit le dataset **réel** (Météo-France + BDIFF) et entraîne le modèle de risque → `modele_risque_reel.joblib` |
 | `predire.py` | Script appelé par l'API Node, répond en JSON |
-| `tester_feu.py` | Injecte un faux départ de feu et vérifie que l'alerte se déclenche |
+| `commun.py` | Chargement (CSV / MongoDB), variables des modèles |
+| `entrainer.py` | Entraîne le **détecteur de départ de feu** (`modele_anomalie.joblib`) |
+| `generer_donnees.py`, `tester_feu.py` | Données simulées et test d'injection d'un faux feu |
 
-## Les modèles
+Fichiers à placer **dans le même dossier que `predire.py`** (le script les cherche à côté de lui) :
+`modele_risque_reel.joblib` et `modele_anomalie.joblib`.
 
-1. **Risque à J+1** (RandomForest). Le niveau de risque (0 faible à 3 très élevé) est calculé avec
-   l'indice d'Angström `I = H/20 + (27 - T)/10` à 13 h. Le modèle prédit le niveau du lendemain à
-   partir de l'état du jour et des tendances. Deux versions :
-   - `modele_risque.joblib` : capteurs seuls (température, pression, humidité) ;
-   - `modele_risque_meteo.joblib` : capteurs + observations de pluie et de vent (pluie du jour,
-     pluie sur 3 jours, jours sans pluie, vent max).
-   `predire.py` prend la version avec météo si elle est disponible, sinon la version capteurs seuls
-   (le JSON indique laquelle dans `modeleRisque`).
-2. **Départ de feu en cours** (IsolationForest + règle) : variations sur 30 min du CO2, de la
-   température et de l'humidité. Alerte si point aberrant ET hausse de CO2 accompagnée d'une
-   hausse de température ou d'une baisse d'humidité. Le CO2 seul ne suffit pas (véhicules, passants).
+## Les deux modèles
+
+1. **Risque d'incendie demain** (`modele_risque_reel.joblib`) : régression logistique entraînée sur
+   16 années réelles (Var, station de Hyères, feux de la BDIFF). Elle donne la **probabilité d'un feu
+   demain dans le département** ; l'alerte se déclenche au-dessus du `seuil` enregistré dans le modèle
+   (réglé pour alerter 20 % des jours). Évaluation année par année : 46 % des jours à feu sont captés
+   avec 20 % de jours en alerte, contre 40 % pour l'indice d'Angström seul et 20 % pour le hasard.
+   Variables : mesures du capteur (13 h UTC, min/max du jour, tendances, Angström, saison) **et**
+   pluie / vent venant de la collection `Meteo`.
+   Sans météo, `predire.py` ne donne que le niveau d'Angström (`modeleRisque: "angstrom"`).
+2. **Départ de feu en cours** (`modele_anomalie.joblib`, IsolationForest + règle) : variations sur 30 min
+   du CO2, de la température et de l'humidité. Entraîné sur vos mesures (ou des mesures simulées).
+   Validé seulement sur des feux **simulés**.
+
+> `entrainer.py` contient encore une section A (risque sur données simulées). Elle est **obsolète** :
+> l'étiquette y vient de la formule d'Angström elle-même. Utilisez le notebook pour le risque ;
+> seule la section B (détecteur de CO2) sert.
 
 ## Utilisation
 
 ```bash
-pip install -r requirements.txt
-python generer_donnees.py                 # crée donnees_simulees.csv et meteo_simulee.csv
-python entrainer.py                       # utilise les deux fichiers ; crée les .joblib
+pip install -r requirements.txt     # scikit-learn est épinglé : le modèle a été enregistré avec cette version
+python generer_donnees.py           # (optionnel) données simulées pour tester
+python entrainer.py                 # crée modele_anomalie.joblib
 python predire.py --csv donnees_simulees.csv --meteo-csv meteo_simulee.csv
 python tester_feu.py
-python predire.py --esp ESP-01 --zone <idZone>   # lit MongoDB (zone = ObjectId de la collection Zone)
-python predire.py --esp ESP-01                   # MongoDB, sans météo
+python predire.py --esp ESP-01 --zone <idZone>   # lit MongoDB : mesures + météo de la zone
 ```
 
-Avec vos propres fichiers : `python entrainer.py mesures.csv meteo.csv`.
+## Sortie de `predire.py` (JSON)
 
-Format du CSV de mesures : `timestamp,temperature,pression,humidite,co2` (+ `feu` optionnel).
-Format du CSV météo : `date,nature,pluieMm,ventKmh,directionVent` (seules les lignes `observation` servent).
+```json
+{
+  "idEsp": "ESP-01",
+  "dateReference": "2026-12-21",
+  "datePrevision": "2026-12-22",
+  "modeleRisque": "reel",
+  "risqueDemain": {
+    "probabiliteFeu": 0.052, "seuilAlerte": 0.647, "alerte": false,
+    "niveauAngstrom": 0, "libelleAngstrom": "faible"
+  },
+  "indiceAngstromAujourdhui": 6.78,
+  "alerteDepartFeu": false,
+  "dernieresMesures": { "timestamp": "...", "temperature": 3.4, "humidite": 100, "pression": 1009.3, "co2": 442 }
+}
+```
+
+`probabiliteFeu`, `seuilAlerte` et `alerte` valent `null` si `modeleRisque` est `"angstrom"`.
+En cas d'erreur : `{ "erreur": "..." }` et code de sortie 1.
 
 ## Collections MongoDB attendues
 
-- `mesures` : `{ idEsp, timestamp (Date), temperature, pression, humidite, co2 }`
-- `meteos` (nom par défaut du modèle mongoose `Meteo`, sinon `--col-meteo`) : schéma `Meteo`
-  `{ zone, nature, date, pluieMm, ventKmh, directionVent, recupereLe }`.
-  La pluie est supposée en mm par enregistrement (elle est sommée par jour), le vent en km/h (maximum du jour).
+- `mesures` : `{ idEsp, timestamp (Date, UTC), temperature, pression, humidite, co2 }`
+- `meteos` (nom par défaut du modèle `Meteo`, sinon `--col-meteo`) :
+  `{ zone, nature, date, pluieMm, ventKmh, directionVent, recupereLe }`. Seules les `observation` servent.
+  **Hypothèses à vérifier** : `pluieMm` est une quantité par enregistrement (elle est sommée par jour) ;
+  `ventKmh` est converti en m/s (le modèle a appris en m/s) ; le vent max du jour est le plus grand `ventKmh`
+  (le modèle a appris avec les rafales, ce sera donc une approximation).
+- L'index d'expiration de `Meteo` (60 jours) suffit pour `pluie_30j` et `sans_pluie_j` (plafonné à 60).
 
 ## Appel depuis l'API Node
 
 ```js
 const { execFile } = require('child_process');
 execFile('python3', ['predire.py', '--esp', idEsp, '--zone', String(idZone)], { cwd: './ia' }, (err, stdout) => {
-  const res = JSON.parse(stdout);       // { risqueDemain, alerteDepartFeu, modeleRisque, ... } ou { erreur }
+  const res = JSON.parse(stdout);   // { risqueDemain, alerteDepartFeu, modeleRisque, ... } ou { erreur }
   // -> stocker res dans la collection "detections" via mongoose
 });
 ```
 
+Dockerfile de l'API : installer Python 3 et `pip install -r requirements.txt`, et copier le dossier `ia/`
+**avec les `.joblib`**.
+
+## Précautions d'usage
+
+- Le capteur doit fournir une mesure vers **13 h UTC** chaque jour ; lancer `predire.py` en soirée
+  (jour entier disponible), comme à l'entraînement. Il faut au moins 4 jours de mesures.
+- Le modèle a appris sur le **Var** : pour une autre zone, relancer le notebook avec le bon `DEPT`.
+- Ne chargez que des `.joblib` produits par votre équipe (le format est un pickle).
+
 ## Limites à écrire dans le rapport
 
-- Les données sont simulées et l'étiquette de risque vient d'une formule, pas d'incendies réels.
-- Il faut au moins 4 jours de mesures (dont une vers 13 h) pour prédire.
-- Les performances sur données simulées ne garantissent rien sur des mesures réelles.
-- L'index d'expiration du schéma `Meteo` supprime les documents après 60 jours : l'entraînement
-  avec météo ne peut donc utiliser que 2 mois d'historique, sauf si vous allongez ce délai
-  ou exportez les observations avant leur suppression.
+- L'étiquette est réelle (BDIFF) mais à l'échelle du **département** : « un feu quelque part », pas « ici ».
+- Gain modeste : +6 points de feux captés par rapport à Angström, et il vient de la pluie et du vent
+  (Météo-France), pas des capteurs ; environ 8 alertes sur 10 tombent un jour sans feu.
+- Beaucoup de feux sont d'origine humaine : la météo ne donne que la propension.
+- Station Météo-France ≠ capteur en forêt ; un seul département évalué.
+- Détecteur de CO2 validé seulement sur des feux simulés, pas sur de vrais feux.

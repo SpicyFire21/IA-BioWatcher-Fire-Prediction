@@ -72,7 +72,7 @@ def charger_meteo_csv(chemin):
     return preparer_meteo(pd.read_csv(chemin))
 
 
-def charger_meteo_mongo(uri, base, zone, collection="meteos", jours=40):
+def charger_meteo_mongo(uri, base, zone, collection="meteos", jours=60):
     """Observations de la zone (ObjectId) sur les derniers jours ; None s'il n'y en a pas."""
     from datetime import datetime, timedelta, timezone
     from bson import ObjectId
@@ -97,6 +97,29 @@ def meteo_par_jour(meteo):
     pluvieux = q["pluieMm"] >= 1.0
     m["jours_sans_pluie"] = (~pluvieux).groupby(pluvieux.cumsum()).cumsum().clip(upper=30)
     m.loc[q["pluieMm"].isna(), "jours_sans_pluie"] = np.nan
+    return m
+
+
+def variables_meteo_reel(meteo, seuil_pluie_mm=1.0):
+    """Variables pluie / vent du modèle entraîné sur données réelles (notebook, section 3).
+
+    Mêmes définitions que le notebook :
+      pluie_jour, sans_pluie_j (jours depuis la dernière pluie >= 1 mm, plafonné à 60),
+      pluie_7j, pluie_30j, vent_max, vent_moy.
+    Le notebook utilise des m/s (Météo-France) alors que le schéma Meteo est en km/h : conversion ici.
+    Hypothèse : pluieMm est une quantité par enregistrement (elle est sommée par jour).
+    """
+    q = meteo.resample("1D").agg({"pluieMm": lambda s: s.sum(min_count=1), "ventKmh": ["max", "mean"]})
+    q.columns = ["pluie", "vent_max_kmh", "vent_moy_kmh"]
+    pj = q["pluie"]
+    pluvieux = pj.fillna(0) >= seuil_pluie_mm
+    m = pd.DataFrame(index=q.index)
+    m["pluie_jour"] = pj
+    m["sans_pluie_j"] = pluvieux.groupby(pluvieux.cumsum()).cumcount().clip(upper=60)
+    m["pluie_7j"] = pj.rolling(7, min_periods=5).sum()
+    m["pluie_30j"] = pj.rolling(30, min_periods=20).sum()
+    m["vent_max"] = q["vent_max_kmh"] / 3.6
+    m["vent_moy"] = q["vent_moy_kmh"] / 3.6
     return m
 
 
