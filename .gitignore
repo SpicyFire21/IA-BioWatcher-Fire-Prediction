@@ -220,4 +220,5 @@ __marimo__/
 .streamlit/secrets.toml
 
 # data
-data/
+data/meteo/
+data/dataset_risque_83.csv
